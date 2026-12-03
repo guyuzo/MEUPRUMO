@@ -55,6 +55,27 @@ export function useAccountMutations() {
     onError: () => toast.error('Não foi possível salvar a conta.'),
   })
 
+  /**
+   * Acerta o saldo atual para o valor real do banco. O saldo é saldo inicial + movimentos pagos desde a
+   * data inicial, então a diferença vai no saldo inicial: não vira despesa nem ganho nos relatórios.
+   */
+  const adjustBalance = useMutation({
+    mutationFn: async ({ account, realBalance }: { account: AccountWithBalance; realBalance: number }) => {
+      const difference = realBalance - account.balance
+      const { error } = await supabase
+        .from('bank_accounts')
+        .update({ initial_balance: account.initial_balance + difference })
+        .eq('id', account.id)
+      if (error) throw error
+      return difference
+    },
+    onSuccess: () => {
+      invalidate()
+      toast.success('Saldo ajustado.')
+    },
+    onError: () => toast.error('Não foi possível ajustar o saldo.'),
+  })
+
   const setArchived = useMutation({
     mutationFn: async ({ id, archived }: { id: string; archived: boolean }) => {
       const { error } = await supabase
@@ -81,5 +102,5 @@ export function useAccountMutations() {
       ),
   })
 
-  return { saveAccount, setArchived, deleteAccount }
+  return { saveAccount, setArchived, deleteAccount, adjustBalance }
 }

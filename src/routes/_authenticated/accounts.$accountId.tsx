@@ -1,7 +1,8 @@
 import { createFileRoute, Link } from '@tanstack/react-router'
-import { ArrowLeft, Plus } from 'lucide-react'
+import { ArrowLeft, Plus, Scale } from 'lucide-react'
 import { useState } from 'react'
 import { z } from 'zod'
+import { AdjustBalanceDialog } from '@/components/accounts/AdjustBalanceDialog'
 import { MonthPicker } from '@/components/shared/pickers'
 import { TotalsBar, TransactionList } from '@/components/transactions/TransactionList'
 import { TransactionFormSheet } from '@/components/transactions/TransactionFormSheet'
@@ -34,6 +35,7 @@ function AccountDetailPage() {
   const transactions = useTransactions({ month, accountId })
   const rows = transactions.data ?? []
   const [sheet, setSheet] = useState<{ open: boolean; tx?: Transaction }>({ open: false })
+  const [adjusting, setAdjusting] = useState(false)
 
   if (accounts.isSuccess && !account) {
     return (
@@ -85,8 +87,14 @@ function AccountDetailPage() {
               {formatCents(account.projected_balance)}
             </p>
           </div>
+          {canEdit && !account.archived_at && (
+            <Button variant="outline" size="sm" className="self-center sm:ml-auto" onClick={() => setAdjusting(true)}>
+              <Scale /> Ajustar saldo
+            </Button>
+          )}
         </Card>
       )}
+      {adjusting && account && <AdjustBalanceDialog account={account} onClose={() => setAdjusting(false)} />}
 
       <div className="flex justify-center sm:justify-start">
         <MonthPicker value={month} onChange={(m) => navigate({ search: { month: m }, replace: true })} />
