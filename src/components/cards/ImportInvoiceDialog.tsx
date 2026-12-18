@@ -1,6 +1,7 @@
 import { addMonths, format, parseISO } from 'date-fns'
 import { AlertTriangle, FileUp, Lock, Upload } from 'lucide-react'
 import { useRef, useState } from 'react'
+import { toast } from 'sonner'
 import { CategoryPicker } from '@/components/planning/CategoryPicker'
 import { MonthPicker } from '@/components/shared/pickers'
 import { Checkbox } from '@/components/ui/checkbox'
@@ -10,8 +11,10 @@ import { Dropdown } from '@/components/ui/dropdown'
 import { FieldError, Input, Label } from '@/components/ui/input'
 import { todayIso, useCards } from '@/hooks/useCards'
 import { useMembers } from '@/hooks/useFamily'
+import { useHousehold } from '@/hooks/useHousehold'
 import {
   duplicateKey,
+  fetchCardParcels,
   fetchExistingKeys,
   PROJECTED_PREFIX,
   useCategorySuggestions,
@@ -24,9 +27,10 @@ import { formatMonthTitle, shiftMonth } from '@/lib/dates'
 import { parseInstallment, upcomingInstallments } from '@/lib/finance/installments'
 import { invoiceDates, invoiceDatesForReference } from '@/lib/finance/invoice'
 import { extractPdfLines, isPdf, PdfPasswordError } from '@/lib/import/pdf'
+import { guessOtherCard } from '@/lib/import/cardGuess'
 import { findParcel, parcelKey, type ParcelIndex } from '@/lib/import/parcels'
 import { findSimilar, type Similar } from '@/lib/import/similar'
-import { classifyLine, normalizeDescription, parsePdfLines, parseStatement, readStatementFile, type LineKind } from '@/lib/import/statement'
+import { classifyLine, normalizeDescription, parsePdfLines, parseStatement, readStatementFile, type LineKind, type StatementLine } from '@/lib/import/statement'
 import { formatCents } from '@/lib/money'
 import { cn } from '@/lib/utils'
 
@@ -123,7 +127,9 @@ function ImportInvoiceDialogContent({ onClose, defaultCardId }: { open: boolean;
   const [today] = useState(todayIso)
 
   const [cardId, setCardId] = useState(defaultCardId ?? '')
-  const card = cards.find((c) => c.id === (cardId || cards[0]?.id))
+  const householdId = useHousehold().current.household.id
+  // Com mais de um cartão, a pessoa escolhe: importar no cartão errado duplica os parcelamentos.
+  const card = cards.find((c) => c.id === (cardId || (cards.length === 1 ? cards[0].id : '')))
   // Padrão: a última fatura fechada (anterior à que está aberta hoje).
   const lastClosed = card ? shiftMonth(invoiceDates(today, card.closing_day, card.due_day).referenceMonth, -1) : null
   const [refChoice, setRefChoice] = useState<string | null>(null)
@@ -135,6 +141,10 @@ function ImportInvoiceDialogContent({ onClose, defaultCardId }: { open: boolean;
   const [warnings, setWarnings] = useState<string[]>([])
   const [error, setError] = useState<string>()
   const [loading, setLoading] = useState(false)
+  // Linhas lidas do arquivo, para refazer a conferência se a pessoa trocar de cartão.
+  const [fileLines, setFileLines] = useState<StatementLine[]>([])
+  // A fatura parece ser de outro cartão (os parcelamentos dela estão lá).
+  const [otherCard, setOtherCard] = useState<{ cardId: string; matches: number } | null>(null)
   const [existingParcels, setExistingParcels] = useState<ExistingKeys['parcels']>(new Map())
   const [existingById, setExistingById] = useState<Map<string, ExistingRow>>(new Map())
   // PDF com senha: guarda o arquivo até a pessoa digitar a senha.
@@ -170,60 +180,7 @@ function ImportInvoiceDialogContent({ onClose, defaultCardId }: { open: boolean;
       }
       if (parsed.lines.length > MAX_ROWS) return setError(`O arquivo tem mais de ${MAX_ROWS} lançamentos.`)
       const sorted = [...parsed.lines].sort((a, b) => a.date.localeCompare(b.date))
-      const existing = await fetchExistingKeys(card.id, sorted[0].date, sorted[sorted.length - 1].date, reference)
-      // O histórico pode ainda estar carregando se o arquivo foi escolhido logo ao abrir.
-      const suggest = suggestions.data ?? (await suggestions.refetch()).data
-      setExistingParcels(existing.parcels)
-      setExistingById(new Map(existing.rows.map((t) => [t.id, t])))
-      // Lançamentos que já têm par certo no arquivo não entram na pergunta de outra linha.
-      const matched = new Set<string>()
-      const matchedKeys = new Set<string>()
-      const reviewed: ReviewRow[] = sorted.map((line) => {
-          const kind = classifyLine(line)
-          const { cardFinal, description } = splitCardFinal(line.description)
-          // Parcela que uma fatura anterior já tinha previsto para esta fatura: a real entra no lugar dela.
-          // Já lançada de verdade (mesmo nome, número e valor): duplicada.
-          const known = kind === 'purchase' ? findParcel(existing.parcels, description, line.amount) : undefined
-          const replaces = known?.projected && known.invoiceMonth === reference ? known.id : null
-          const duplicate =
-            !replaces &&
-            ((known != null && !known.projected) || existing.externalIds.has(line.externalId) || existing.keys.has(duplicateKey(line.date, line.amount, line.description)))
-          if (known && (replaces || duplicate)) matched.add(known.id)
-          if (duplicate) matchedKeys.add(duplicateKey(line.date, line.amount, line.description))
-          const hint = suggest?.get(normalizeDescription(description)) ?? suggest?.get(normalizeDescription(line.description))
-          return {
-            id: line.externalId,
-            date: line.date,
-            description,
-            cardFinal,
-            bankDescription: description,
-            replaces,
-            member_id: '',
-            amount: line.amount,
-            kind,
-            duplicate,
-            // Pagamentos da fatura e duplicados vêm desmarcados.
-            include: kind !== 'payment' && !duplicate,
-            category_id: kind === 'purchase' ? (hint?.category_id ?? '') : '',
-            subcategory_id: kind === 'purchase' ? (hint?.subcategory_id ?? '') : '',
-            similar: null,
-            answer: null,
-          }
-        })
-      const fileIds = new Set(sorted.map((l) => l.externalId))
-      const candidates = existing.rows.filter(
-        (t) =>
-          !matched.has(t.id) &&
-          !(t.external_id && fileIds.has(t.external_id)) &&
-          (t.inPlan || !matchedKeys.has(duplicateKey(t.date, t.amount, t.description))),
-      )
-      // Gasto de mesmo valor, parcelamento de mesmo nome ou valor, ou linha repetida: perguntar antes de importar.
-      const similar = findSimilar(
-        reviewed.map((r) => ({ id: r.id, date: r.date, description: r.description, amount: r.amount, comparable: r.kind !== 'payment' })),
-        candidates,
-        new Set(reviewed.filter((r) => r.duplicate || r.replaces).map((r) => r.id)),
-      )
-      setRows(reviewed.map((r) => ({ ...r, similar: similar.get(r.id) ?? null })))
+      await review(sorted, card.id, reference)
       setWarnings(parsed.warnings)
       setFileName(file.name)
     } catch {
@@ -233,6 +190,86 @@ function ImportInvoiceDialogContent({ onClose, defaultCardId }: { open: boolean;
     }
   }
 
+  /** Confere as linhas do arquivo com o que já está no cartão e monta a revisão. */
+  const review = async (sorted: StatementLine[], targetCardId: string, reference: string) => {
+    const [existing, parcels] = await Promise.all([
+      fetchExistingKeys(targetCardId, sorted[0].date, sorted[sorted.length - 1].date, reference),
+      fetchCardParcels(householdId, reference),
+    ])
+    const purchases = sorted.map((l) => ({ description: splitCardFinal(l.description).description, amount: l.amount }))
+    const guess = guessOtherCard(purchases, parcels, reference, targetCardId)
+    setOtherCard(guess && cards.some((c) => c.id === guess.cardId) ? guess : null)
+    setFileLines(sorted)
+    // O histórico pode ainda estar carregando se o arquivo foi escolhido logo ao abrir.
+    const suggest = suggestions.data ?? (await suggestions.refetch()).data
+    setExistingParcels(existing.parcels)
+    setExistingById(new Map(existing.rows.map((t) => [t.id, t])))
+    // Lançamentos que já têm par certo no arquivo não entram na pergunta de outra linha.
+    const matched = new Set<string>()
+    const matchedKeys = new Set<string>()
+    const reviewed: ReviewRow[] = sorted.map((line) => {
+        const kind = classifyLine(line)
+        const { cardFinal, description } = splitCardFinal(line.description)
+        // Parcela que uma fatura anterior já tinha previsto para esta fatura: a real entra no lugar dela.
+        // Já lançada de verdade (mesmo nome, número e valor): duplicada.
+        const known = kind === 'purchase' ? findParcel(existing.parcels, description, line.amount) : undefined
+        const replaces = known?.projected && known.invoiceMonth === reference ? known.id : null
+        const duplicate =
+          !replaces &&
+          ((known != null && !known.projected) || existing.externalIds.has(line.externalId) || existing.keys.has(duplicateKey(line.date, line.amount, line.description)))
+        if (known && (replaces || duplicate)) matched.add(known.id)
+        if (duplicate) matchedKeys.add(duplicateKey(line.date, line.amount, line.description))
+        const hint = suggest?.get(normalizeDescription(description)) ?? suggest?.get(normalizeDescription(line.description))
+        return {
+          id: line.externalId,
+          date: line.date,
+          description,
+          cardFinal,
+          bankDescription: description,
+          replaces,
+          member_id: '',
+          amount: line.amount,
+          kind,
+          duplicate,
+          // Pagamentos da fatura e duplicados vêm desmarcados.
+          include: kind !== 'payment' && !duplicate,
+          category_id: kind === 'purchase' ? (hint?.category_id ?? '') : '',
+          subcategory_id: kind === 'purchase' ? (hint?.subcategory_id ?? '') : '',
+          similar: null,
+          answer: null,
+        }
+      })
+    const fileIds = new Set(sorted.map((l) => l.externalId))
+    const candidates = existing.rows.filter(
+      (t) =>
+        !matched.has(t.id) &&
+        !(t.external_id && fileIds.has(t.external_id)) &&
+        (t.inPlan || !matchedKeys.has(duplicateKey(t.date, t.amount, t.description))),
+    )
+    // Gasto de mesmo valor, parcelamento de mesmo nome ou valor, ou linha repetida: perguntar antes de importar.
+    const similar = findSimilar(
+      reviewed.map((r) => ({ id: r.id, date: r.date, description: r.description, amount: r.amount, comparable: r.kind !== 'payment' })),
+      candidates,
+      new Set(reviewed.filter((r) => r.duplicate || r.replaces).map((r) => r.id)),
+    )
+    setRows(reviewed.map((r) => ({ ...r, similar: similar.get(r.id) ?? null })))
+  }
+
+  const switchCard = async (id: string) => {
+    if (!reference) return
+    setLoading(true)
+    try {
+      await review(fileLines, id, reference)
+      setRefChoice(reference)
+      setCardId(id)
+    } catch {
+      toast.error('Não foi possível conferir com o outro cartão. Tente de novo.')
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  const cardName = (id: string) => cards.find((c) => c.id === id)?.name ?? 'outro cartão'
   const selected = (rows ?? []).filter((r) => r.include && r.kind !== 'payment')
   const total = selected.reduce((s, r) => s + r.amount, 0)
   const projections = rows && reference ? buildProjections(rows, reference, existingParcels) : []
@@ -274,7 +311,7 @@ function ImportInvoiceDialogContent({ onClose, defaultCardId }: { open: boolean;
   ]
 
   const submit = async () => {
-    if (!card || !reference || selected.length + projections.length === 0 || pending.length > 0) return
+    if (!card || !reference || selected.length + projections.length === 0 || pending.length > 0 || otherCard) return
     const payload: ImportRow[] = selected.map((r) => {
       const replaces = r.replaces ?? (r.answer === 'replace' && r.similar?.source === 'existing' ? r.similar.tx.id : null)
       return {
@@ -317,6 +354,7 @@ function ImportInvoiceDialogContent({ onClose, defaultCardId }: { open: boolean;
               <Dropdown
                 id="imp-card"
                 value={card?.id ?? ''}
+                placeholder="Escolha o cartão desta fatura"
                 onChange={(id) => {
                   setCardId(id)
                   setRefChoice(null)
@@ -351,11 +389,11 @@ function ImportInvoiceDialogContent({ onClose, defaultCardId }: { open: boolean;
               const file = e.dataTransfer.files[0]
               if (file) handleFile(file)
             }}
-            disabled={loading}
-            className="flex w-full flex-col items-center gap-2 rounded-xl border-2 border-dashed border-input px-4 py-10 text-center hover:border-primary hover:bg-muted/50"
+            disabled={loading || !card}
+            className="flex w-full flex-col items-center gap-2 rounded-xl border-2 border-dashed border-input px-4 py-10 text-center hover:border-primary hover:bg-muted/50 disabled:pointer-events-none disabled:opacity-60"
           >
             <FileUp className="size-8 text-muted-foreground" />
-            <span className="text-sm font-medium">{loading ? 'Lendo arquivo…' : 'Escolher arquivo da fatura'}</span>
+            <span className="text-sm font-medium">{loading ? 'Lendo arquivo…' : card ? 'Escolher arquivo da fatura' : 'Escolha o cartão primeiro'}</span>
             <span className="text-xs text-muted-foreground">PDF, OFX ou CSV · ou arraste aqui · o arquivo é lido no seu navegador</span>
           </button>
           {locked && (
@@ -402,6 +440,24 @@ function ImportInvoiceDialogContent({ onClose, defaultCardId }: { open: boolean;
         </div>
       ) : (
         <div className="space-y-3">
+          {otherCard && (
+            <div className="space-y-3 rounded-xl bg-amber-500/10 p-3 text-sm ring-1 ring-amber-500/30">
+              <p>
+                <AlertTriangle className="mr-1 inline size-4 text-amber-700 dark:text-amber-400" />
+                <span className="font-medium">Esta fatura parece ser do cartão {cardName(otherCard.cardId)}.</span> {otherCard.matches} parcelamentos
+                dela já estão nele, e você escolheu {card?.name}. No cartão errado, as parcelas ficam duplicadas.
+              </p>
+              <div className="flex flex-wrap gap-2">
+                <Button size="sm" disabled={loading} onClick={() => switchCard(otherCard.cardId)}>
+                  Trocar para {cardName(otherCard.cardId)}
+                </Button>
+                <Button size="sm" variant="outline" disabled={loading} onClick={() => setOtherCard(null)}>
+                  É mesmo do {card?.name}
+                </Button>
+              </div>
+            </div>
+          )}
+
           {warnings.length > 0 && (
             <details className="rounded-lg bg-muted px-3 py-2 text-xs text-muted-foreground">
               <summary className="cursor-pointer">
@@ -580,9 +636,11 @@ function ImportInvoiceDialogContent({ onClose, defaultCardId }: { open: boolean;
               <Button variant="outline" onClick={() => setRows(null)}>
                 Voltar
               </Button>
-              <Button onClick={submit} disabled={selected.length + projections.length === 0 || pending.length > 0 || importStatement.isPending}>
+              <Button onClick={submit} disabled={selected.length + projections.length === 0 || pending.length > 0 || Boolean(otherCard) || loading || importStatement.isPending}>
                 <Upload />{' '}
-                {pending.length > 0
+                {otherCard
+                  ? 'Confirme o cartão'
+                  : pending.length > 0
                   ? `Responda ${pending.length} possíve${pending.length === 1 ? 'l duplicado' : 'is duplicados'}`
                   : selected.length > 0
                     ? `Importar ${selected.length}`

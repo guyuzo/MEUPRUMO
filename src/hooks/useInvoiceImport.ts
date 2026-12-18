@@ -4,7 +4,8 @@ import { toast } from 'sonner'
 import { useHousehold } from '@/hooks/useHousehold'
 import { shiftMonth } from '@/lib/dates'
 import { parseInstallment } from '@/lib/finance/installments'
-import { buildParcelIndex } from '@/lib/import/parcels'
+import type { CardParcel } from '@/lib/import/cardGuess'
+import { buildParcelIndex, findParcel } from '@/lib/import/parcels'
 import { SIMILAR_WINDOW_DAYS } from '@/lib/import/similar'
 import { normalizeDescription } from '@/lib/import/statement'
 import { supabase } from '@/lib/supabase'
@@ -133,6 +134,69 @@ export async function fetchExistingKeys(cardId: string, from: string, to: string
     externalIds: new Set(period.map((t) => t.external_id).filter(Boolean) as string[]),
     parcels,
     rows,
+  }
+}
+
+/** Parcelas da fatura importada e da anterior em todos os cartões (para conferir se o cartão escolhido é o certo). */
+export async function fetchCardParcels(householdId: string, reference: string): Promise<CardParcel[]> {
+  const { data, error } = await supabase
+    .from('transactions')
+    .select('card_id, description, amount, competence_month')
+    .eq('household_id', householdId)
+    .eq('kind', 'card_purchase')
+    .not('card_id', 'is', null)
+    .gte('competence_month', shiftMonth(reference, -1))
+    .lte('competence_month', reference)
+    .or('description.like.%/%,description.ilike.%parc%,description.ilike.% de %')
+  if (error) throw error
+  return data as CardParcel[]
+}
+
+/**
+ * Compras importadas que mudaram de cartão: as parcelas futuras previstas a partir delas vão junto.
+ * A que já existir no cartão de destino é apagada em vez de mudar, para não ficar repetida; e a
+ * prevista do destino sai quando a parcela real chega.
+ */
+export async function moveProjectedParcels(moved: { id: string; card_id: string | null; external_id: string | null }[], cardId: string) {
+  const changed = moved.filter((t) => t.card_id && t.card_id !== cardId && t.external_id && !isProjected(t.external_id))
+  if (changed.length === 0) return
+  const oldCards = [...new Set(changed.map((t) => t.card_id!))]
+  const [futureRes, targetRes, realRes] = await Promise.all([
+    supabase.from('transactions').select(`${TX_FIELDS}, card_id`).in('card_id', oldCards).like('external_id', `${PROJECTED_PREFIX}%`),
+    supabase
+      .from('transactions')
+      .select(TX_FIELDS)
+      .eq('card_id', cardId)
+      .eq('kind', 'card_purchase')
+      .or(`external_id.like."${PROJECTED_PREFIX}%",installment_plan_id.not.is.null`),
+    supabase.from('transactions').select(TX_FIELDS).in('id', changed.map((t) => t.id)),
+  ])
+  for (const res of [futureRes, targetRes, realRes]) if (res.error) throw res.error
+  const origins = new Set(changed.map((t) => `${t.card_id}|${t.external_id}`))
+  const future = futureRes.data!.filter((t) => origins.has(`${t.card_id}|${t.external_id!.slice(PROJECTED_PREFIX.length).replace(/:\d+$/, '')}`))
+  const target = buildParcelIndex(
+    targetRes.data!.map((t) => ({
+      id: t.id,
+      description: t.description,
+      amount: t.amount,
+      projected: isProjected(t.external_id),
+      invoiceMonth: t.competence_month,
+    })),
+  )
+  const replaced = realRes.data!.flatMap((t) => {
+    const found = t.kind === 'card_purchase' ? findParcel(target, t.description, t.amount, t.competence_month) : undefined
+    return found?.projected ? [found.id] : []
+  })
+  const repeated = future.filter((t) => findParcel(target, t.description, t.amount))
+  const toDelete = [...new Set([...replaced, ...repeated.map((t) => t.id)])]
+  const toMove = future.filter((t) => !repeated.includes(t)).map((t) => t.id)
+  if (toMove.length > 0) {
+    const { error } = await supabase.from('transactions').update({ card_id: cardId }).in('id', toMove)
+    if (error) throw error
+  }
+  if (toDelete.length > 0) {
+    const { error } = await supabase.from('transactions').delete().in('id', toDelete)
+    if (error) throw error
   }
 }
 

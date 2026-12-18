@@ -118,7 +118,7 @@ export function TransactionsScreen({
           </div>
         )}
       </div>
-      <ImportInvoiceDialog open={importOpen} onClose={() => setImportOpen(false)} />
+      <ImportInvoiceDialog open={importOpen} defaultCardId={cardId} onClose={() => setImportOpen(false)} />
 
       <div className="flex justify-center sm:justify-start">
         <MonthPicker value={search.month} onChange={(month) => setSearch({ month })} />

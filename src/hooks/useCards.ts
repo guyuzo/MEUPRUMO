@@ -67,7 +67,7 @@ export interface InstallmentPlanWithParts {
   installments: number
   first_date: string
   created_at: string
-  parts: Pick<Transaction, 'id' | 'amount' | 'installment_number' | 'invoice_id' | 'category_id' | 'household_member_id'>[]
+  parts: Pick<Transaction, 'id' | 'amount' | 'installment_number' | 'invoice_id' | 'category_id' | 'household_member_id' | 'competence_month'>[]
 }
 
 /** Compras parceladas com as parcelas (a fatura de cada uma diz quando é cobrada). */
@@ -78,7 +78,7 @@ export function useInstallmentPlans() {
     queryFn: async (): Promise<InstallmentPlanWithParts[]> => {
       const { data, error } = await supabase
         .from('installment_plans')
-        .select('*, parts:transactions(id, amount, installment_number, invoice_id, category_id, household_member_id)')
+        .select('*, parts:transactions(id, amount, installment_number, invoice_id, category_id, household_member_id, competence_month)')
         .eq('household_id', householdId)
         .order('first_date', { ascending: false })
       if (error) throw error

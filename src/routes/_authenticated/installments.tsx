@@ -1,10 +1,13 @@
 import { createFileRoute, Link } from '@tanstack/react-router'
-import { CalendarCheck, Layers } from 'lucide-react'
+import { CalendarCheck, Layers, Trash2 } from 'lucide-react'
 import { useState } from 'react'
 import { BankLogo } from '@/components/cards/BankLogo'
+import { DeleteInstallmentsDialog } from '@/components/cards/DeleteInstallmentsDialog'
 import { CategoryIcon } from '@/components/planning/CategoryIcon'
 import { EmptyState, ListSkeleton, PageHeader, ProgressBar } from '@/components/shared/layout'
+import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
+import { usePermission } from '@/hooks/useHousehold'
 import { useInstallmentViews, type PlanView } from '@/hooks/useInstallmentViews'
 import { useCategories } from '@/hooks/usePlanning'
 import { formatMonthTitle } from '@/lib/dates'
@@ -16,7 +19,10 @@ export const Route = createFileRoute('/_authenticated/installments')({ component
 function InstallmentsPage() {
   const plans = useInstallmentViews()
   const categories = useCategories().data ?? []
+  const canEdit = usePermission('transactions', 'edit')
   const [showDone, setShowDone] = useState(false)
+  const [deleting, setDeleting] = useState<PlanView | null>(null)
+  const onDelete = canEdit ? setDeleting : undefined
 
   const categoryById = new Map(categories.map((c) => [c.id, c]))
   const { all: views, active, done, monthly } = plans
@@ -59,7 +65,7 @@ function InstallmentsPage() {
           ) : (
             <div className="grid gap-3 sm:grid-cols-2">
               {active.map((v) => (
-                <PlanCard key={v.plan.id} view={v} category={categoryById.get(v.plan.parts[0]?.category_id ?? '')} />
+                <PlanCard key={v.plan.id} view={v} onDelete={onDelete} category={categoryById.get(v.plan.parts[0]?.category_id ?? '')} />
               ))}
             </div>
           )}
@@ -72,7 +78,7 @@ function InstallmentsPage() {
               {showDone && (
                 <div className="mt-3 grid gap-3 sm:grid-cols-2">
                   {done.map((v) => (
-                    <PlanCard key={v.plan.id} view={v} category={categoryById.get(v.plan.parts[0]?.category_id ?? '')} />
+                    <PlanCard key={v.plan.id} view={v} onDelete={onDelete} category={categoryById.get(v.plan.parts[0]?.category_id ?? '')} />
                   ))}
                 </div>
               )}
@@ -80,11 +86,21 @@ function InstallmentsPage() {
           )}
         </>
       )}
+
+      {deleting && <DeleteInstallmentsDialog view={deleting} onClose={() => setDeleting(null)} />}
     </div>
   )
 }
 
-function PlanCard({ view, category }: { view: PlanView; category?: { emoji: string; color: string } }) {
+function PlanCard({
+  view,
+  category,
+  onDelete,
+}: {
+  view: PlanView
+  category?: { emoji: string; color: string }
+  onDelete?: (view: PlanView) => void
+}) {
   const { plan, card, charged, remaining, remainingAmount, installmentAmount, startMonth, endMonth, thisMonth } = view
   const finished = remaining === 0
   return (
@@ -120,6 +136,18 @@ function PlanCard({ view, category }: { view: PlanView; category?: { emoji: stri
           </p>
         </div>
         <p className="shrink-0 text-right text-sm font-semibold tabular-nums">{formatCents(plan.total_amount)}</p>
+        {onDelete && (
+          <Button
+            variant="ghost"
+            size="icon"
+            className="-mr-2 -mt-2 shrink-0 text-muted-foreground hover:text-destructive"
+            aria-label={`Apagar parcelamento ${plan.description}`}
+            title="Apagar parcelamento"
+            onClick={() => onDelete(view)}
+          >
+            <Trash2 />
+          </Button>
+        )}
       </div>
 
       <div className="space-y-1.5">

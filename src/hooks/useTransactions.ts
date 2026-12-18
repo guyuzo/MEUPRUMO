@@ -2,6 +2,7 @@ import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tansta
 import { format } from 'date-fns'
 import { toast } from 'sonner'
 import { useHousehold } from '@/hooks/useHousehold'
+import { moveProjectedParcels } from '@/hooks/useInvoiceImport'
 import type { MonthKey } from '@/lib/dates'
 import { supabase } from '@/lib/supabase'
 import type { PaymentMethod, Transaction, TxDirection, TxKind, TxStatus } from '@/types/database'
@@ -111,6 +112,19 @@ async function applySplits(transactionIds: string[], splits: SplitInput) {
   }
 }
 
+/** Altera lançamentos; se o cartão mudar, as parcelas futuras previstas das compras importadas vão junto. */
+async function updateTransactions(ids: string[], patch: Partial<Pick<Transaction, QuickField>>) {
+  let before: { id: string; card_id: string | null; external_id: string | null }[] = []
+  if (patch.card_id) {
+    const { data, error } = await supabase.from('transactions').select('id, card_id, external_id').in('id', ids)
+    if (error) throw error
+    before = data
+  }
+  const { error } = await supabase.from('transactions').update(patch).in('id', ids)
+  if (error) throw error
+  if (patch.card_id) await moveProjectedParcels(before, patch.card_id)
+}
+
 export function useTransactionMutations() {
   const queryClient = useQueryClient()
   const householdId = useHousehold().current.household.id
@@ -196,8 +210,7 @@ export function useTransactionMutations() {
   /** Edição rápida de um campo direto na lista (nome, categoria, cartão/conta, pessoa). */
   const updateFields = useMutation({
     mutationFn: async ({ id, patch }: { id: string; patch: Partial<Pick<Transaction, QuickField>> }) => {
-      const { error } = await supabase.from('transactions').update(patch).eq('id', id)
-      if (error) throw error
+      await updateTransactions([id], patch)
     },
     onSuccess: invalidate,
     onError: () => toast.error('Não foi possível salvar a alteração.'),
@@ -207,8 +220,7 @@ export function useTransactionMutations() {
   const updateMany = useMutation({
     mutationFn: async ({ ids, patch }: { ids: string[]; patch: Partial<Pick<Transaction, QuickField>> }) => {
       if (ids.length === 0) return
-      const { error } = await supabase.from('transactions').update(patch).in('id', ids)
-      if (error) throw error
+      await updateTransactions(ids, patch)
     },
     onSuccess: (_, { ids }) => {
       invalidate()
