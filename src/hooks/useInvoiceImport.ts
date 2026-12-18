@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { addDays, format, parseISO } from 'date-fns'
 import { toast } from 'sonner'
 import { useHousehold } from '@/hooks/useHousehold'
+import { shiftMonth } from '@/lib/dates'
 import { parseInstallment } from '@/lib/finance/installments'
 import { buildParcelIndex } from '@/lib/import/parcels'
 import { SIMILAR_WINDOW_DAYS } from '@/lib/import/similar'
@@ -55,15 +56,16 @@ export const isProjected = (externalId: string | null | undefined) => Boolean(ex
 const shiftDay = (date: string, days: number) => format(addDays(parseISO(date), days), 'yyyy-MM-dd')
 
 const TX_FIELDS =
-  'id, occurred_on, amount, description, external_id, kind, installment_plan_id, category_id, subcategory_id, household_member_id, invoice_month'
+  'id, occurred_on, amount, description, external_id, kind, installment_plan_id, category_id, subcategory_id, household_member_id, invoice_month, competence_month'
 
 /**
  * O que já está no cartão para comparar com o arquivo da fatura `reference`:
  * - lançamentos do período do arquivo (com folga de dias): duplicados e "mesmo valor";
- * - parcelas previstas desta fatura em diante (a data delas não serve: cada banco data as parcelas de um jeito).
+ * - parcelas previstas desta fatura em diante (a data delas não serve: cada banco data as parcelas de um jeito);
+ * - parcelamentos desta fatura, para perguntar se a linha é a mesma compra.
  */
 export async function fetchExistingKeys(cardId: string, from: string, to: string, reference: string) {
-  const [periodRes, projectedRes] = await Promise.all([
+  const [periodRes, projectedRes, nearbyRes] = await Promise.all([
     supabase
       .from('transactions')
       .select(TX_FIELDS)
@@ -77,14 +79,38 @@ export async function fetchExistingKeys(cardId: string, from: string, to: string
       .eq('card_id', cardId)
       .like('external_id', `${PROJECTED_PREFIX}%`)
       .gte('invoice_month', reference),
+    // Um mês de folga: o parcelamento do app pode ter começado uma fatura antes ou depois da do banco.
+    supabase
+      .from('transactions')
+      .select(TX_FIELDS)
+      .eq('card_id', cardId)
+      .eq('kind', 'card_purchase')
+      .gte('competence_month', shiftMonth(reference, -1))
+      .lte('competence_month', shiftMonth(reference, 1)),
   ])
   if (periodRes.error) throw periodRes.error
   if (projectedRes.error) throw projectedRes.error
-  const period = periodRes.data.filter((t) => !isProjected(t.external_id))
+  if (nearbyRes.error) throw nearbyRes.error
+  // Parcelamento criado no app nunca é descartado sozinho como duplicado: a tela pergunta.
+  const period = periodRes.data.filter((t) => !isProjected(t.external_id) && !t.installment_plan_id)
   const projected = projectedRes.data
+
+  // De cada parcelamento do app, a parcela desta fatura (ou a vizinha, se não houver nesta).
+  const planParcels = new Map<string, (typeof projected)[number]>()
+  for (const t of nearbyRes.data) {
+    if (!t.installment_plan_id) continue
+    if (!planParcels.has(t.installment_plan_id) || t.competence_month === reference) planParcels.set(t.installment_plan_id, t)
+  }
+  const installments = [
+    ...planParcels.values(),
+    ...nearbyRes.data.filter((t) => !t.installment_plan_id && t.competence_month === reference && (isProjected(t.external_id) || parseInstallment(t.description))),
+  ]
+  const installmentIds = new Set(installments.map((t) => t.id))
 
   const toRow = (t: (typeof projected)[number]) => ({
     id: t.id,
+    external_id: t.external_id as string | null,
+    installment: installmentIds.has(t.id),
     date: t.occurred_on,
     description: t.description,
     amount: t.kind === 'card_refund' ? -t.amount : t.amount,
@@ -94,8 +120,8 @@ export async function fetchExistingKeys(cardId: string, from: string, to: string
     subcategory_id: t.subcategory_id as string | null,
     household_member_id: t.household_member_id as string | null,
   })
-  // Candidatos a "mesmo valor": os do período e as previstas desta fatura.
-  const rows = [...period, ...projected.filter((t) => t.invoice_month === reference)].map(toRow)
+  // Candidatos à pergunta "é o mesmo?": os gastos do período e os parcelamentos desta fatura.
+  const rows = [...period.filter((t) => !installmentIds.has(t.id)), ...installments].map(toRow)
   // Parcelas já no app: as previstas são trocadas pela real; as reais são duplicadas.
   const parcels = buildParcelIndex(
     [...period, ...projected]

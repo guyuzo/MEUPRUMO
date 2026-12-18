@@ -50,7 +50,7 @@ interface ReviewRow {
   bankDescription: string
   /** Parcela prevista (de uma fatura importada antes) que esta linha substitui. */
   replaces: string | null
-  /** Gasto com o mesmo valor (no cartão ou repetido no arquivo): a pessoa responde se é o mesmo. */
+  /** Gasto parecido (mesmo valor, ou parcelamento com o mesmo nome ou valor): a pessoa responde se é o mesmo. */
   similar: Similar | null
   answer: SimilarAnswer | null
 }
@@ -82,6 +82,8 @@ function buildProjections(rows: ReviewRow[], reference: string, existing: Parcel
   for (const r of rows) {
     // Já lançada também conta: reimportar uma fatura antiga completa as parcelas futuras que faltam.
     if (r.kind !== 'purchase' || !(r.include || r.duplicate)) continue
+    // Trocou uma parcela prevista com outro nome: as próximas dessa compra já estão no app.
+    if (r.answer === 'replace' && r.similar?.source === 'existing' && r.similar.tx.projected) continue
     for (const next of upcomingFor(r.description, r.bankDescription)) {
       const key = parcelKey(next.description)
       if (!key || inFile.has(key) || findParcel(existing, next.description, r.amount)) continue
@@ -173,6 +175,9 @@ function ImportInvoiceDialogContent({ onClose, defaultCardId }: { open: boolean;
       const suggest = suggestions.data ?? (await suggestions.refetch()).data
       setExistingParcels(existing.parcels)
       setExistingById(new Map(existing.rows.map((t) => [t.id, t])))
+      // Lançamentos que já têm par certo no arquivo não entram na pergunta de outra linha.
+      const matched = new Set<string>()
+      const matchedKeys = new Set<string>()
       const reviewed: ReviewRow[] = sorted.map((line) => {
           const kind = classifyLine(line)
           const { cardFinal, description } = splitCardFinal(line.description)
@@ -183,6 +188,8 @@ function ImportInvoiceDialogContent({ onClose, defaultCardId }: { open: boolean;
           const duplicate =
             !replaces &&
             ((known != null && !known.projected) || existing.externalIds.has(line.externalId) || existing.keys.has(duplicateKey(line.date, line.amount, line.description)))
+          if (known && (replaces || duplicate)) matched.add(known.id)
+          if (duplicate) matchedKeys.add(duplicateKey(line.date, line.amount, line.description))
           const hint = suggest?.get(normalizeDescription(description)) ?? suggest?.get(normalizeDescription(line.description))
           return {
             id: line.externalId,
@@ -203,10 +210,17 @@ function ImportInvoiceDialogContent({ onClose, defaultCardId }: { open: boolean;
             answer: null,
           }
         })
-      // Mesmo valor de um gasto já no cartão (ou repetido no arquivo): perguntar antes de importar.
+      const fileIds = new Set(sorted.map((l) => l.externalId))
+      const candidates = existing.rows.filter(
+        (t) =>
+          !matched.has(t.id) &&
+          !(t.external_id && fileIds.has(t.external_id)) &&
+          (t.inPlan || !matchedKeys.has(duplicateKey(t.date, t.amount, t.description))),
+      )
+      // Gasto de mesmo valor, parcelamento de mesmo nome ou valor, ou linha repetida: perguntar antes de importar.
       const similar = findSimilar(
         reviewed.map((r) => ({ id: r.id, date: r.date, description: r.description, amount: r.amount, comparable: r.kind !== 'payment' })),
-        existing.rows,
+        candidates,
         new Set(reviewed.filter((r) => r.duplicate || r.replaces).map((r) => r.id)),
       )
       setRows(reviewed.map((r) => ({ ...r, similar: similar.get(r.id) ?? null })))
@@ -224,7 +238,7 @@ function ImportInvoiceDialogContent({ onClose, defaultCardId }: { open: boolean;
   const projections = rows && reference ? buildProjections(rows, reference, existingParcels) : []
   const update = (id: string, patch: Partial<ReviewRow>) => setRows((list) => list?.map((r) => (r.id === id ? { ...r, ...patch } : r)) ?? null)
 
-  // Resposta sobre o gasto de mesmo valor. "Usar o da fatura" herda categoria e pessoa do lançado à mão.
+  // Resposta sobre o gasto parecido. "Usar o da fatura" herda categoria e pessoa do lançado à mão.
   const answerFor = (r: ReviewRow, answer: SimilarAnswer): ReviewRow => {
     if (answer === 'keep') return { ...r, answer, include: false }
     if (answer === 'replace' && r.similar?.source === 'existing') {
@@ -431,7 +445,7 @@ function ImportInvoiceDialogContent({ onClose, defaultCardId }: { open: boolean;
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-amber-500/10 p-3 text-sm">
               <p className="min-w-0 flex-1">
                 <AlertTriangle className="mr-1 inline size-4 text-amber-700 dark:text-amber-400" />
-                {similarCount === 1 ? '1 gasto tem' : `${similarCount} gastos têm`} o mesmo valor de outro já lançado ou repetido na fatura.{' '}
+                {similarCount === 1 ? '1 gasto parece' : `${similarCount} gastos parecem`} com outro já lançado ou repetido na fatura (mesmo nome ou valor).{' '}
                 {pending.length > 0 ? (
                   <span className="font-medium">Diga em cada linha se é o mesmo gasto ({pending.length} sem resposta).</span>
                 ) : (
@@ -582,16 +596,19 @@ function ImportInvoiceDialogContent({ onClose, defaultCardId }: { open: boolean;
   )
 }
 
-/** Pergunta de uma linha com o mesmo valor de outro gasto: é o mesmo ou são diferentes? */
+const MATCH_LABEL = { name: 'o mesmo nome', amount: 'o mesmo valor', both: 'o mesmo nome e valor' }
+
+/** Pergunta de uma linha parecida com outro gasto ou parcelamento: é o mesmo ou são diferentes? */
 function SimilarQuestion({ row, other, onAnswer }: { row: ReviewRow; other?: ReviewRow; onAnswer: (a: SimilarAnswer) => void }) {
   const similar = row.similar!
+  const installment = similar.source === 'existing' && similar.tx.installment
   const options: { value: SimilarAnswer; label: string }[] =
     similar.source === 'existing'
       ? [
-          { value: 'keep', label: 'É o mesmo · manter o que já está' },
+          { value: 'keep', label: installment ? 'É a mesma · não repetir' : 'É o mesmo · manter o que já está' },
           // Parcela de um parcelamento do app não pode ser trocada sozinha.
-          ...(similar.tx.inPlan ? [] : [{ value: 'replace' as const, label: 'É o mesmo · usar o da fatura' }]),
-          { value: 'different', label: 'São diferentes' },
+          ...(similar.tx.inPlan ? [] : [{ value: 'replace' as const, label: installment ? 'É a mesma · usar a da fatura' : 'É o mesmo · usar o da fatura' }]),
+          { value: 'different', label: installment ? 'São diferentes · lançar também' : 'São diferentes' },
         ]
       : [
           { value: 'keep', label: 'É cobrança repetida · importar só uma' },
@@ -605,7 +622,12 @@ function SimilarQuestion({ row, other, onAnswer }: { row: ReviewRow; other?: Rev
       )}
     >
       <p className="min-w-0 flex-1 basis-full sm:basis-auto">
-        {similar.source === 'existing' ? (
+        {similar.source === 'existing' && installment ? (
+          <>
+            Já existe um parcelamento com {MATCH_LABEL[similar.by]}: <span className="font-medium">“{similar.tx.description}”</span>, parcela de{' '}
+            <span className="tabular-nums">{formatCents(similar.tx.amount)}</span>. É a mesma compra?
+          </>
+        ) : similar.source === 'existing' ? (
           <>
             Mesmo valor de <span className="font-medium">“{similar.tx.description}”</span> em {format(parseISO(similar.tx.date), 'dd/MM')}, já
             lançado neste cartão. É o mesmo gasto?
