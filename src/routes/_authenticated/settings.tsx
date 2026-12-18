@@ -6,6 +6,7 @@ import { useState, type ReactNode } from 'react'
 import { useForm } from 'react-hook-form'
 import { toast } from 'sonner'
 import { z } from 'zod'
+import { AssistantsSection } from '@/components/shared/AssistantsSection'
 import { Field, PageHeader } from '@/components/shared/layout'
 import { MonthPicker } from '@/components/shared/pickers'
 import { Checkbox } from '@/components/ui/checkbox'
@@ -27,6 +28,7 @@ function SettingsPage() {
   const { current } = useHousehold()
   const isOwner = current.permission.role === 'owner'
   const canViewTx = usePermission('transactions', 'view')
+  const canEditTx = usePermission('transactions', 'edit')
 
   return (
     <div className="max-w-3xl space-y-6">
@@ -34,6 +36,7 @@ function SettingsPage() {
       <ProfileSection />
       <PasswordSection />
       <ThemeSection />
+      {canEditTx && <AssistantsSection />}
       {canViewTx && <ExportSection />}
       {isOwner && <DangerSection />}
     </div>
