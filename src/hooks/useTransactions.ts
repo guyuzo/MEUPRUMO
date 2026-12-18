@@ -9,6 +9,8 @@ import type { PaymentMethod, Transaction, TxDirection, TxKind, TxStatus } from '
 export interface TransactionFilters {
   month: MonthKey
   accountId?: string
+  /** Cartão de crédito: compras, estornos e pagamentos de fatura dele. */
+  cardId?: string
   categoryId?: string
   status?: TxStatus
   direction?: TxDirection
@@ -37,6 +39,7 @@ export function useTransactions(filters: TransactionFilters) {
       if (filters.accountId) {
         query = query.or(`bank_account_id.eq.${filters.accountId},destination_account_id.eq.${filters.accountId}`)
       }
+      if (filters.cardId) query = query.eq('card_id', filters.cardId)
       if (filters.categoryId) query = query.eq('category_id', filters.categoryId)
       if (filters.status) query = query.eq('status', filters.status)
       if (filters.direction) query = query.eq('direction', filters.direction)

@@ -11,6 +11,7 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Select } from '@/components/ui/select'
 import { useAccounts } from '@/hooks/useAccounts'
+import { useCards } from '@/hooks/useCards'
 import { useMembers } from '@/hooks/useFamily'
 import { usePermission } from '@/hooks/useHousehold'
 import { useCategories } from '@/hooks/usePlanning'
@@ -23,6 +24,7 @@ import type { Transaction } from '@/types/database'
 export const transactionsSearchSchema = z.object({
   month: z.string().refine(isMonthKey).catch(currentMonthKey).default(currentMonthKey),
   account: z.string().optional().catch(undefined),
+  card: z.string().optional().catch(undefined),
   category: z.string().optional().catch(undefined),
   member: z.string().optional().catch(undefined),
   status: z.enum(['pending', 'paid']).optional().catch(undefined),
@@ -65,9 +67,13 @@ export function TransactionsScreen({
   type Search = TransactionsSearch
   const canEdit = usePermission('transactions', 'edit')
   const accounts = useAccounts().data ?? []
+  const cards = useCards().data ?? []
   const categories = useCategories().data ?? []
   const members = useMembers().data ?? []
   const isIncome = scope === 'income'
+  // Receitas filtram por conta; Despesas, por cartão (o extrato de uma conta fica em Contas).
+  const accountId = isIncome ? search.account : undefined
+  const cardId = isIncome ? undefined : search.card
 
   // Busca digitada aplica ao parar de digitar.
   const [term, setTerm] = useState(search.q ?? '')
@@ -81,7 +87,8 @@ export function TransactionsScreen({
 
   const transactions = useTransactions({
     month: search.month,
-    accountId: search.account,
+    accountId,
+    cardId,
     categoryId: search.category,
     status: search.status,
     direction: isIncome ? undefined : search.direction,
@@ -117,7 +124,7 @@ export function TransactionsScreen({
         <MonthPicker value={search.month} onChange={(month) => setSearch({ month })} />
       </div>
 
-      <TotalsBar totals={computeTotals(rows, search.account)} />
+      <TotalsBar totals={computeTotals(rows, accountId)} />
 
       <div className={cn('grid gap-2 sm:grid-cols-2', isIncome ? 'lg:grid-cols-5' : 'lg:grid-cols-6')}>
         <div className="relative lg:col-span-2">
@@ -151,18 +158,33 @@ export function TransactionsScreen({
           ))}
           <option value="none">Casa (sem pessoa)</option>
         </Select>
-        <Select
-          aria-label="Conta"
-          value={search.account ?? ''}
-          onChange={(e) => setSearch({ account: e.target.value || undefined })}
-        >
-          <option value="">Todas as contas</option>
-          {accounts.map((a) => (
-            <option key={a.id} value={a.id} data-color={a.color}>
-              {a.name}
-            </option>
-          ))}
-        </Select>
+        {isIncome ? (
+          <Select
+            aria-label="Conta"
+            value={search.account ?? ''}
+            onChange={(e) => setSearch({ account: e.target.value || undefined })}
+          >
+            <option value="">Todas as contas</option>
+            {accounts.map((a) => (
+              <option key={a.id} value={a.id} data-color={a.color}>
+                {a.name}
+              </option>
+            ))}
+          </Select>
+        ) : (
+          <Select
+            aria-label="Cartão de crédito"
+            value={search.card ?? ''}
+            onChange={(e) => setSearch({ card: e.target.value || undefined })}
+          >
+            <option value="">Todos os cartões</option>
+            {cards.map((c) => (
+              <option key={c.id} value={c.id} data-color={c.color}>
+                {c.name}
+              </option>
+            ))}
+          </Select>
+        )}
         <Select
           aria-label="Categoria"
           value={search.category ?? ''}
@@ -204,14 +226,14 @@ export function TransactionsScreen({
       <TransactionList
         transactions={rows}
         loading={transactions.isPending}
-        accountId={search.account}
+        accountId={accountId}
         onSelect={(tx) => setSheet({ open: true, tx })}
       />
 
       <TransactionFormSheet
         open={sheet.open && !isCardEntry(sheet.tx)}
         transaction={sheet.tx}
-        defaults={{ bank_account_id: search.account, ...(isIncome ? { kind: 'income' as const } : {}) }}
+        defaults={{ bank_account_id: accountId, ...(isIncome ? { kind: 'income' as const } : {}) }}
         onClose={() => setSheet({ open: false })}
       />
       <CardPurchaseSheet
